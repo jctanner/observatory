@@ -13,6 +13,18 @@ _TOOL_CALL_RE = re.compile(
     r"\U0001f527\s+(\w+)\s+\$\s+(.+)$", re.MULTILINE
 )
 
+# fullsend >= 0.55 Workflow progress lines (rendered by upstream #8913), e.g.
+#   ⚙ Task w308p0pgj: <description> — running
+#   ⚙ Task w308p0pgj / agent #1 (abdd4ff4123beddb0) [Read]: read input — running (attempt 1)
+#   ⚙ Hook SessionStart:startup [SessionStart] — running
+#   ⚙ Bash: ... / ⚙ Workflow / ⚙ ScheduleWakeup / ⚙ Background tasks: ...
+_WORKFLOW_AGENT_RE = re.compile(
+    r"^\u2699\s+Task\s+(\S+)\s+/\s+agent\s+#(\d+)\s+\((\w+)\)\s+\[([^\]]*)\]:\s*(.*)$"
+)
+_WORKFLOW_TASK_RE = re.compile(r"^\u2699\s+Task\s+(\S+):\s+(.*)$")
+_WORKFLOW_HOOK_RE = re.compile(r"^\u2699\s+Hook\s+(.*)$")
+_WORKFLOW_OTHER_RE = re.compile(r"^\u2699\s+(.*)$")
+
 _PIP_INSTALL_RE = re.compile(
     r"Successfully installed\s+(.+)$", re.MULTILINE
 )
@@ -81,6 +93,34 @@ async def parse_job_trace(db: aiosqlite.Connection, run_id: int, log_text: str) 
             section = m.group(1)
             ts = _first_match(_TIMESTAMP_RE, stripped)
             events.append((run_id, "job_trace", "section_end", ts, section, line_num))
+            continue
+
+        # fullsend Workflow progress (⚙ ...) — must run before the error filter,
+        # since task lines can contain the word "failed"
+        m = _WORKFLOW_AGENT_RE.search(content)
+        if m:
+            ts = _first_match(_TIMESTAMP_RE, stripped)
+            events.append((run_id, "job_trace", "agent", ts,
+                           f"task {m.group(1)} agent #{m.group(2)} [{m.group(4)}]: {m.group(5)}", line_num))
+            continue
+
+        m = _WORKFLOW_TASK_RE.search(content)
+        if m:
+            ts = _first_match(_TIMESTAMP_RE, stripped)
+            events.append((run_id, "job_trace", "task", ts,
+                           f"{m.group(1)}: {m.group(2)}", line_num))
+            continue
+
+        m = _WORKFLOW_HOOK_RE.search(content)
+        if m:
+            ts = _first_match(_TIMESTAMP_RE, stripped)
+            events.append((run_id, "job_trace", "hook", ts, m.group(1), line_num))
+            continue
+
+        m = _WORKFLOW_OTHER_RE.search(content)
+        if m:
+            ts = _first_match(_TIMESTAMP_RE, stripped)
+            events.append((run_id, "job_trace", "workflow", ts, m.group(1), line_num))
             continue
 
         # Claude Code tool calls (🔧 Bash $ ...)

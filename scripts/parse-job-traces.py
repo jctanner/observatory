@@ -45,6 +45,12 @@ CLAUDE_VERSION_RE = re.compile(r"^(\d+\.\d+\.\d+) \(Claude Code\)")
 TOOL_CALL_RE = re.compile(r"🔧\s+(\w+)\s+\$\s+(.*)")
 SUBAGENT_RE = re.compile(r"🤖\s+Agent\s+\[([^\]]+)\]\s+(.*)")
 
+# fullsend >= 0.55 Workflow progress lines (upstream #8913)
+WORKFLOW_AGENT_RE = re.compile(r"^\s*⚙\s+Task\s+(\S+)\s+/\s+agent\s+#(\d+)\s+\((\w+)\)\s+\[([^\]]*)\]:\s*(.*)")
+WORKFLOW_TASK_RE = re.compile(r"^\s*⚙\s+Task\s+(\S+):\s+(.*)")
+WORKFLOW_HOOK_RE = re.compile(r"^\s*⚙\s+Hook\s+(.*)")
+WORKFLOW_OTHER_RE = re.compile(r"^\s*⚙\s+(.*)")
+
 
 def classify_line(content: str, state: dict) -> dict | None:
     """Classify a single line and return a structured event, or None to skip."""
@@ -74,6 +80,50 @@ def classify_line(content: str, state: dict) -> dict | None:
         state["in_block"] = "response"
         state["block_content"] = [text]
         return event  # return flushed thinking, response will flush later
+
+    # fullsend Workflow progress (⚙ ...)
+    m = WORKFLOW_AGENT_RE.match(content)
+    if m:
+        event = _flush_block(state)
+        agent_event = {
+            "type": "agent",
+            "task_id": m.group(1),
+            "agent_number": m.group(2),
+            "agent_id": m.group(3),
+            "role": m.group(4),
+            "text": m.group(5),
+        }
+        if event:
+            state["_pending"] = agent_event
+            return event
+        return agent_event
+
+    m = WORKFLOW_TASK_RE.match(content)
+    if m:
+        event = _flush_block(state)
+        task_event = {"type": "task", "task_id": m.group(1), "text": m.group(2)}
+        if event:
+            state["_pending"] = task_event
+            return event
+        return task_event
+
+    m = WORKFLOW_HOOK_RE.match(content)
+    if m:
+        event = _flush_block(state)
+        hook_event = {"type": "hook", "text": m.group(1)}
+        if event:
+            state["_pending"] = hook_event
+            return event
+        return hook_event
+
+    m = WORKFLOW_OTHER_RE.match(content)
+    if m:
+        event = _flush_block(state)
+        wf_event = {"type": "workflow", "text": m.group(1)}
+        if event:
+            state["_pending"] = wf_event
+            return event
+        return wf_event
 
     # Tool call
     m = TOOL_CALL_RE.search(content)
