@@ -191,3 +191,15 @@ Validation:
 - `npm test -- Hallucinations` — 6 passed
 - `npm run build` — passed with the existing Vite chunk-size warning
 - `./.venv/bin/python -m py_compile src/backend/crud/claim_reports.py scripts/export-claim-assurance-report.py` — passed
+
+## 2026-12-02 — claim scripts can use an inference gateway
+
+- `scripts/extract-claims.py` and `scripts/verify-claims.py` select the model
+  endpoint from the standard Anthropic SDK variables: `ANTHROPIC_BASE_URL`
+  (with `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`) uses the Messages API
+  at that URL, such as an inference gateway; otherwise Vertex AI as before,
+  where `ANTHROPIC_VERTEX_BASE_URL` already redirects the SDK. The Claude Code
+  subprocess in `verify-claims.py` follows the same choice.
+- Checked against a Model Relay Messages endpoint: both scripts' clients
+  answered on `claude-sonnet-4-6`.
+- `uv run --extra dev python -m pytest -q` — 393 passed

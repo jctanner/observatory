@@ -2,8 +2,8 @@
 """Verify extracted claims against source material in artifact directories.
 
 Reads unverified claims from the database, finds co-located source material
-in ./var/artifacts/, and uses Claude via Vertex AI as a judge to evaluate
-each claim against the evidence.
+in ./var/artifacts/, and uses Claude (Vertex AI or a Messages API gateway,
+see below) as a judge to evaluate each claim against the evidence.
 
 Usage:
     python scripts/verify-claims.py                    # verify all pending
@@ -13,7 +13,14 @@ Usage:
 
 Requires:
     - anthropic[vertex] pip package
-    - GCP credentials
+
+Model endpoint (standard Anthropic SDK variables):
+    - ANTHROPIC_BASE_URL set: the Anthropic Messages API at that URL, e.g. an
+      inference gateway such as Model Relay, authenticated with
+      ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN).
+    - otherwise Vertex AI: ANTHROPIC_VERTEX_PROJECT_ID, CLOUD_ML_REGION and
+      Google credentials; ANTHROPIC_VERTEX_BASE_URL points it at a gateway
+      that serves the Vertex interface.
 """
 
 import argparse
@@ -30,7 +37,7 @@ import threading
 from pathlib import Path
 
 try:
-    from anthropic import AnthropicVertex
+    from anthropic import Anthropic, AnthropicVertex
 except ImportError:
     sys.exit("anthropic[vertex] is required: pip install 'anthropic[vertex]'")
 
@@ -103,8 +110,17 @@ SOURCE MATERIAL:
 """
 
 
-def get_client() -> AnthropicVertex:
+def get_client() -> Anthropic | AnthropicVertex:
+    if os.environ.get("ANTHROPIC_BASE_URL"):
+        return Anthropic()
     return AnthropicVertex(project_id=PROJECT_ID, region=REGION)
+
+
+def endpoint_description() -> str:
+    if os.environ.get("ANTHROPIC_BASE_URL"):
+        return f"Messages API {os.environ['ANTHROPIC_BASE_URL']}"
+    gateway = os.environ.get("ANTHROPIC_VERTEX_BASE_URL")
+    return f"Vertex AI project={PROJECT_ID} region={REGION}" + (f" via {gateway}" if gateway else "")
 
 
 ARCH_QUERY = ROOT / "var" / "bin" / "arch-query"
@@ -633,7 +649,9 @@ def process_claim(args_tuple: tuple) -> None:
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN", os.path.expanduser("~/.local/bin/claude"))
 SKILL_FILE = ROOT / ".claude" / "skills" / "verify-claim" / "SKILL.md"
 
-CLAUDE_ENV = {
+# Claude Code follows the same endpoint as get_client(); with
+# ANTHROPIC_BASE_URL it inherits that URL and key from the environment.
+CLAUDE_ENV = {"CLAUDE_CODE_USE_VERTEX": "0"} if os.environ.get("ANTHROPIC_BASE_URL") else {
     "CLAUDE_CODE_USE_VERTEX": "1",
     "CLOUD_ML_REGION": os.environ.get("CLOUD_ML_REGION", "global"),
     "ANTHROPIC_VERTEX_PROJECT_ID": os.environ.get("ANTHROPIC_VERTEX_PROJECT_ID", PROJECT_ID),
@@ -884,7 +902,7 @@ def main():
     if args.workers is None:
         args.workers = 3 if args.mode.startswith("agentic") else 5
 
-    log.info("Using Vertex AI project=%s region=%s model=%s workers=%d", PROJECT_ID, REGION, MODEL, args.workers)
+    log.info("Using %s model=%s workers=%d", endpoint_description(), MODEL, args.workers)
 
     db = sqlite3.connect(DB_PATH)
     db.row_factory = sqlite3.Row

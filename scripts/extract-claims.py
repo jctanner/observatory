@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Extract verifiable claims from pipeline artifact files.
 
-Reads artifact markdown from ./var/artifacts/, calls Claude via Vertex AI
-to decompose text into atomic verifiable claims, and writes structured
-JSON to ./var/claims/.
+Reads artifact markdown from ./var/artifacts/, calls Claude (Vertex AI or a
+Messages API gateway, see below) to decompose text into atomic verifiable
+claims, and writes structured JSON to ./var/claims/.
 
 Usage:
     python scripts/extract-claims.py                           # all pipelines
@@ -13,9 +13,16 @@ Usage:
 
 Requires:
     - anthropic[vertex] pip package
-    - GCP credentials at ~/.config/gcloud/application_default_credentials.json
-      (or GOOGLE_APPLICATION_CREDENTIALS env var)
-    - ANTHROPIC_VERTEX_PROJECT_ID env var (default: itpc-gcp-ai-eng-claude)
+
+Model endpoint (standard Anthropic SDK variables):
+    - ANTHROPIC_BASE_URL set: the Anthropic Messages API at that URL, e.g. an
+      inference gateway such as Model Relay, authenticated with
+      ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN).
+    - otherwise Vertex AI: ANTHROPIC_VERTEX_PROJECT_ID, CLOUD_ML_REGION and
+      Google credentials; ANTHROPIC_VERTEX_BASE_URL points it at a gateway
+      that serves the Vertex interface.
+      Vertex defaults: project itpc-gcp-ai-eng-claude, credentials from
+      GOOGLE_APPLICATION_CREDENTIALS or the gcloud ADC file.
 """
 
 import argparse
@@ -28,7 +35,7 @@ import threading
 from pathlib import Path
 
 try:
-    from anthropic import AnthropicVertex
+    from anthropic import Anthropic, AnthropicVertex
 except ImportError:
     sys.exit("anthropic[vertex] is required: pip install 'anthropic[vertex]'")
 
@@ -92,11 +99,20 @@ Document:
 """
 
 
-def get_client() -> AnthropicVertex:
+def get_client() -> Anthropic | AnthropicVertex:
+    if os.environ.get("ANTHROPIC_BASE_URL"):
+        return Anthropic()
     return AnthropicVertex(
         project_id=PROJECT_ID,
         region=REGION,
     )
+
+
+def endpoint_description() -> str:
+    if os.environ.get("ANTHROPIC_BASE_URL"):
+        return f"Messages API {os.environ['ANTHROPIC_BASE_URL']}"
+    gateway = os.environ.get("ANTHROPIC_VERTEX_BASE_URL")
+    return f"Vertex AI project={PROJECT_ID} region={REGION}" + (f" via {gateway}" if gateway else "")
 
 
 def extract_claims_from_text(client: AnthropicVertex, text: str) -> list[dict]:
@@ -252,7 +268,7 @@ def main():
     parser.add_argument("--workers", type=int, default=5, help="Concurrent extraction workers (default: 5)")
     args = parser.parse_args()
 
-    log.info("Using Vertex AI project=%s region=%s model=%s workers=%d", PROJECT_ID, REGION, MODEL, args.workers)
+    log.info("Using %s model=%s workers=%d", endpoint_description(), MODEL, args.workers)
 
     client = get_client()
 
