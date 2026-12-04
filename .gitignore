@@ -10,6 +10,7 @@ __pycache__/
 # Node
 node_modules/
 src/frontend/dist/
+*.tsbuildinfo
 
 # Runtime data
 data/observatory.db
