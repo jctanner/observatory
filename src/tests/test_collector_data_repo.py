@@ -1,5 +1,5 @@
 """Tests for the data repo collector: failure semantics, run-dir layout,
-legacy layout."""
+directory-unit (legacy) layout."""
 
 import hashlib
 import json
@@ -103,6 +103,32 @@ def _v1_responses(job_id="111", files=None, root="RHAISTRAT", sha="abc123def456"
     ]
 
 
+def _legacy_responses():
+    """Response sequence for a directory-unit cycle: one grouping dir with
+    two timestamp units, one file each, plus one root blob."""
+    return [
+        _resp(200, {"default_branch": "main"}),                     # project
+        _resp(200, [{"id": "deadbeef42"}]),                         # commits
+        _resp(200, [                                                  # root listing
+            {"type": "tree", "path": "RHAIRFE", "name": "RHAIRFE"},
+            {"type": "blob", "path": "README.md", "name": "README.md"},
+        ]),
+        _resp(200, [                                                  # RHAIRFE children
+            {"type": "tree", "path": "RHAIRFE/20260101-000000", "name": "20260101-000000"},
+            {"type": "tree", "path": "RHAIRFE/20260102-000000", "name": "20260102-000000"},
+        ]),
+        _resp(200, content=b"# readme"),                             # root blob
+        _resp(200, [                                                  # newest unit tree
+            {"type": "blob", "path": "RHAIRFE/20260102-000000/b.result.md"},
+        ]),
+        _resp(200, content=b"# newest"),                             # newest unit file
+        _resp(200, [                                                  # oldest unit tree
+            {"type": "blob", "path": "RHAIRFE/20260101-000000/a.result.md"},
+        ]),
+        _resp(200, content=b"# oldest"),                             # oldest unit file
+    ]
+
+
 async def _artifacts(db):
     cursor = await db.execute(
         "SELECT pipeline_run_id, source, source_ref, file_path FROM job_artifacts "
@@ -157,12 +183,12 @@ async def test_commit_fetch_failure_freezes_sha(client):
 
 @pytest.mark.asyncio
 async def test_legacy_tree_failure_keeps_existing_artifacts(client):
-    """A tree fetch failure must not delete artifacts already stored."""
+    """A unit tree fetch failure must not delete artifacts already stored."""
     db = await get_db()
     pipeline, run_ids = await _seed(db)
     await db.execute(
         """INSERT INTO job_artifacts (pipeline_run_id, source, source_ref, file_path, content)
-        VALUES (?, 'data_repo', 'oldsha', 'RHAIRFE/old.md', ?)""",
+        VALUES (?, 'data_repo', 'RHAIRFE/20260100-000000', 'RHAIRFE/20260100-000000/old.md', ?)""",
         (run_ids[1], b"old"),
     )
     await db.commit()
@@ -174,9 +200,10 @@ async def test_legacy_tree_failure_keeps_existing_artifacts(client):
             {"type": "tree", "path": "RHAIRFE", "name": "RHAIRFE"},
         ]),
         _resp(200, [  # RHAIRFE children: no run dirs
+            {"type": "tree", "path": "RHAIRFE/20260100-000000", "name": "20260100-000000"},
             {"type": "tree", "path": "RHAIRFE/20260101-000000", "name": "20260101-000000"},
         ]),
-        _resp(401),  # recursive tree fetch fails
+        _resp(401),  # newest (un-ingested) unit tree fetch fails
     ])
     with patch("backend.collector.data_repo.backend.config") as mock_config:
         mock_config.settings.gitlab_token = "fake-token"
@@ -188,8 +215,12 @@ async def test_legacy_tree_failure_keeps_existing_artifacts(client):
             patcher.stop()
 
     rows = await _artifacts(db)
-    assert len(rows) == 1 and rows[0]["file_path"] == "RHAIRFE/old.md"
+    assert len(rows) == 1 and rows[0]["file_path"] == "RHAIRFE/20260100-000000/old.md"
 
+
+# ---------------------------------------------------------------------------
+# Run-dir layout (strat-publication-v1)
+# ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_v1_run_dirs_linked_to_matching_run(client):
@@ -307,20 +338,15 @@ async def test_v1_partial_dir_is_reingested(client):
     assert len(rows) == 2  # full set, stale row replaced
 
 
+# ---------------------------------------------------------------------------
+# Directory-unit layout (legacy timestamp repos)
+# ---------------------------------------------------------------------------
+
 @pytest.mark.asyncio
-async def test_legacy_layout_stores_files_and_advances_sha(client):
+async def test_legacy_per_dir_stores_units_and_advances_sha(client):
     db = await get_db()
     pipeline, run_ids = await _seed(db)
-    mock_client = _client([
-        _resp(200, {"default_branch": "main"}),
-        _resp(200, [{"id": "deadbeef42"}]),
-        _resp(200, [{"type": "tree", "path": "RHAIRFE", "name": "RHAIRFE"}]),
-        _resp(200, [{"type": "tree", "path": "RHAIRFE/20260101-000000", "name": "20260101-000000"}]),
-        _resp(200, [  # recursive tree
-            {"type": "blob", "path": "RHAIRFE/20260101-000000/a.result.md"},
-        ]),
-        _resp(200, content=b"# result"),
-    ])
+    mock_client = _client(_legacy_responses())
     with patch("backend.collector.data_repo.backend.config") as mock_config:
         mock_config.settings.gitlab_token = "fake-token"
         patcher = _patch_client(mock_client)
@@ -330,10 +356,123 @@ async def test_legacy_layout_stores_files_and_advances_sha(client):
             patcher.stop()
 
     rows = await _artifacts(db)
-    assert len(rows) == 1
-    assert rows[0]["pipeline_run_id"] == run_ids[1]  # latest run
-    assert rows[0]["source_ref"] == "deadbeef42"[:12]
+    by_path = {r["file_path"]: r for r in rows}
+    assert set(by_path) == {
+        "README.md",
+        "RHAIRFE/20260101-000000/a.result.md",
+        "RHAIRFE/20260102-000000/b.result.md",
+    }
+    # all linked to the latest run, keyed by their unit dir
+    assert all(r["pipeline_run_id"] == run_ids[1] for r in rows)
+    assert by_path["RHAIRFE/20260101-000000/a.result.md"]["source_ref"] == "RHAIRFE/20260101-000000"
+    assert by_path["README.md"]["source_ref"] == ""
+
     cursor = await db.execute(
         "SELECT last_data_repo_sha FROM collector_state WHERE pipeline_id = ?", (pipeline["id"],)
     )
     assert (await cursor.fetchone())[0] == "deadbeef42"
+
+
+@pytest.mark.asyncio
+async def test_legacy_second_cycle_stores_nothing_new(client):
+    """A second cycle re-scans (presence-keyed) but stores nothing new."""
+    db = await get_db()
+    pipeline, run_ids = await _seed(db)
+
+    with patch("backend.collector.data_repo.backend.config") as mock_config:
+        mock_config.settings.gitlab_token = "fake-token"
+        patcher = _patch_client(_client(_legacy_responses()))
+        try:
+            await collect_data_repo(db, pipeline)
+        finally:
+            patcher.stop()
+
+    # Second cycle: same sha -> project, commits, listings only
+    second = _client(_legacy_responses()[:4])
+    with patch("backend.collector.data_repo.backend.config") as mock_config:
+        mock_config.settings.gitlab_token = "fake-token"
+        patcher = _patch_client(second)
+        try:
+            await collect_data_repo(db, pipeline)
+        finally:
+            patcher.stop()
+
+    rows = await _artifacts(db)
+    assert len(rows) == 3  # nothing new, nothing lost
+
+
+@pytest.mark.asyncio
+async def test_legacy_file_cap_defers_units(client, monkeypatch):
+    """Units beyond the per-cycle file cap are deferred to later cycles."""
+    import backend.collector.data_repo as data_repo_mod
+    monkeypatch.setattr(data_repo_mod, "_MAX_FILES_PER_CYCLE", 1)
+
+    db = await get_db()
+    pipeline, _ = await _seed(db)
+    responses = _legacy_responses()
+    # newest unit's tree lists two files; cap reached inside it, and the
+    # oldest unit must be deferred (its fetches never happen)
+    responses[5] = _resp(200, [
+        {"type": "blob", "path": "RHAIRFE/20260102-000000/b.result.md"},
+        {"type": "blob", "path": "RHAIRFE/20260102-000000/c.result.md"},
+    ])
+    responses.insert(6, _resp(200, content=b"# second"))
+    del responses[8:]  # oldest unit tree + file never fetched
+
+    mock_client = _client(responses)
+    with patch("backend.collector.data_repo.backend.config") as mock_config:
+        mock_config.settings.gitlab_token = "fake-token"
+        patcher = _patch_client(mock_client)
+        try:
+            await collect_data_repo(db, pipeline)
+        finally:
+            patcher.stop()
+
+    paths = {r["file_path"] for r in await _artifacts(db)}
+    # root blob + both files of the newest unit stored; oldest unit deferred
+    assert paths == {
+        "README.md",
+        "RHAIRFE/20260102-000000/b.result.md",
+        "RHAIRFE/20260102-000000/c.result.md",
+    }
+
+
+@pytest.mark.asyncio
+async def test_legacy_ingests_root_level_timestamp_dirs(client):
+    """Timestamp dirs directly at the root are units (no grouping dir)."""
+    db = await get_db()
+    pipeline, run_ids = await _seed(db)
+    mock_client = _client([
+        _resp(200, {"default_branch": "main"}),
+        _resp(200, [{"id": "cafe123456"}]),
+        _resp(200, [  # root: two timestamp dirs + a blob
+            {"type": "tree", "path": "2026-05-27T22-56-17Z", "name": "2026-05-27T22-56-17Z"},
+            {"type": "tree", "path": "2026-05-28T02-40-27Z", "name": "2026-05-28T02-40-27Z"},
+            {"type": "blob", "path": "summary.json", "name": "summary.json"},
+        ]),
+        # descents into root dirs look for run dirs (none; children are blobs)
+        _resp(200, [{"type": "blob", "path": "2026-05-27T22-56-17Z/report.md"}]),
+        _resp(200, [{"type": "blob", "path": "2026-05-28T02-40-27Z/report.md"}]),
+        # root blob raw fetch
+        _resp(200, content=b"{}"),
+        # newest unit tree + file
+        _resp(200, [{"type": "blob", "path": "2026-05-28T02-40-27Z/report.md"}]),
+        _resp(200, content=b"newest report"),
+        # oldest unit tree + file
+        _resp(200, [{"type": "blob", "path": "2026-05-27T22-56-17Z/report.md"}]),
+        _resp(200, content=b"oldest report"),
+    ])
+    with patch("backend.collector.data_repo.backend.config") as mock_config:
+        mock_config.settings.gitlab_token = "fake-token"
+        patcher = _patch_client(mock_client)
+        try:
+            await collect_data_repo(db, pipeline)
+        finally:
+            patcher.stop()
+
+    paths = {r["file_path"] for r in await _artifacts(db)}
+    assert paths == {
+        "summary.json",
+        "2026-05-27T22-56-17Z/report.md",
+        "2026-05-28T02-40-27Z/report.md",
+    }

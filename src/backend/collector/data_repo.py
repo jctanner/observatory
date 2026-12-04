@@ -9,12 +9,15 @@ Two repository layouts are supported:
   the GitLab job id recorded on ``ci_job`` artifacts) and ingested
   incrementally — already-stored run dirs are skipped, so ingestion is
   idempotent and survives partial failures.
-- **Legacy layout**: the whole repository tree is fetched on each new commit
-  and linked to the latest run of the pipeline.
+- **Directory-unit layout** (legacy timestamp repos): each top-level
+  timestamp directory is ingested as one unit, newest first, linked to the
+  pipeline's latest run. Timestamp directories live either at the repository
+  root or under a single grouping directory (e.g. ``RHAISTRAT/``).
 
-Fetch failures raise ``CollectionError`` so the scheduler can surface them;
-``last_data_repo_sha`` is only advanced after a successful cycle, and existing
-artifacts are never deleted before their replacement has been fetched.
+Both modes are incremental and idempotent (presence-keyed on the directory),
+bounded per cycle, and never delete previously stored artifacts. Fetch
+failures raise ``CollectionError`` so the scheduler can surface them;
+``last_data_repo_sha`` is only advanced after a successful cycle.
 """
 
 import hashlib
@@ -33,12 +36,16 @@ logger = logging.getLogger(__name__)
 
 _RUN_DIR_RE = re.compile(r"^run-gitlab-job-(\d+)$")
 
+# Root-level files (README, summary.json, …) are stored once under this
+# source_ref; directory paths can never be empty, so it cannot collide.
+_ROOT_SOURCE_REF = ""
+
 # Bounds on API usage per cycle.
 _MAX_LIST_PAGES = 20
 _MAX_ROOT_DESCENTS = 5
 _MAX_TREE_PAGES = 10
-_MAX_FILES = 500
 _MAX_NEW_RUN_DIRS_PER_CYCLE = 25
+_MAX_FILES_PER_CYCLE = 2000
 
 
 def _api_base(repo_url: str) -> str:
@@ -85,37 +92,58 @@ async def _list_dir(
     return entries
 
 
-async def _list_run_dirs(
+async def _scan_layout(
     client: httpx.AsyncClient,
     encoded_path: str,
     default_branch: str,
-) -> dict[str, str]:
-    """Find run-gitlab-job-* directories: {job_id: dir_path}.
+) -> tuple[dict[str, str], list[str], list[dict]]:
+    """Scan the repository's top levels.
 
-    Scans the repository root and (bounded) one level below it, so run dirs
-    nested under a grouping directory (e.g. ``RHAISTRAT/``) are found without
-    paying for a full recursive tree of a huge legacy repo.
+    Returns ``(run_dirs, units, root_blobs)``: run dirs keyed by job id,
+    directory-unit paths for legacy ingestion, and top-level blob entries.
+    Scans the root and (bounded) one level below it, so run dirs and
+    timestamp dirs nested under a grouping directory are found without
+    paying for a full recursive tree of a huge repo.
     """
     root = await _list_dir(client, encoded_path, default_branch)
     run_dirs: dict[str, str] = {}
-    descend: list[str] = []
+    root_dirs: list[str] = []
+    root_blobs: list[dict] = []
     for entry in root:
-        if entry.get("type") != "tree":
-            continue
-        match = _RUN_DIR_RE.match(entry.get("name", ""))
-        if match:
-            run_dirs[match.group(1)] = entry["path"]
-        else:
-            descend.append(entry["path"])
-    for dir_path in descend[:_MAX_ROOT_DESCENTS]:
+        if entry.get("type") == "blob":
+            root_blobs.append(entry)
+        elif entry.get("type") == "tree":
+            match = _RUN_DIR_RE.match(entry.get("name", ""))
+            if match:
+                run_dirs[match.group(1)] = entry["path"]
+            else:
+                root_dirs.append(entry["path"])
+
+    child_blobs: list[dict] = []
+    child_dirs: list[str] = []
+    for dir_path in root_dirs[:_MAX_ROOT_DESCENTS]:
         children = await _list_dir(client, encoded_path, default_branch, path=dir_path)
         for child in children:
-            if child.get("type") != "tree":
-                continue
-            match = _RUN_DIR_RE.match(child.get("name", ""))
-            if match:
-                run_dirs[match.group(1)] = child["path"]
-    return run_dirs
+            if child.get("type") == "blob":
+                child_blobs.append(child)
+            elif child.get("type") == "tree":
+                match = _RUN_DIR_RE.match(child.get("name", ""))
+                if match:
+                    run_dirs[match.group(1)] = child["path"]
+                else:
+                    child_dirs.append(child["path"])
+
+    # Timestamp directories live either at the root or under a single
+    # grouping directory; pick the level that actually holds them. Loose
+    # files under a grouping directory are stored as root files; files
+    # inside root-level units belong to those units (stored once via their
+    # unit tree), so they are not treated as root files.
+    if len(root_dirs) == 1:
+        units = child_dirs
+        root_blobs.extend(child_blobs)
+    else:
+        units = root_dirs
+    return run_dirs, units, root_blobs
 
 
 async def _fetch_raw(
@@ -178,6 +206,18 @@ async def _set_data_repo_sha(db, pipeline_id: int, sha: str) -> None:
     await db.commit()
 
 
+async def _relink_to_latest_run(db, pipeline_id: int, run_id: int) -> None:
+    """Keep legacy-layout artifacts visible on the pipeline's latest run."""
+    await db.execute(
+        """UPDATE job_artifacts SET pipeline_run_id = ?
+        WHERE source = 'data_repo' AND pipeline_run_id IN (
+            SELECT id FROM pipeline_runs WHERE pipeline_id = ?
+        ) AND pipeline_run_id != ?""",
+        (run_id, pipeline_id, run_id),
+    )
+    await db.commit()
+
+
 async def _run_pk_for_job(db, pipeline_id: int, job_id: str) -> int | None:
     """Map a GitLab job id to this pipeline's run via its ci_job artifacts."""
     cursor = await db.execute(
@@ -189,6 +229,25 @@ async def _run_pk_for_job(db, pipeline_id: int, job_id: str) -> int | None:
     )
     row = await cursor.fetchone()
     return row[0] if row else None
+
+
+async def _stored_count(db, pipeline_id: int, source_ref: str) -> int:
+    cursor = await db.execute(
+        """SELECT COUNT(*) FROM job_artifacts ja
+        JOIN pipeline_runs pr ON pr.id = ja.pipeline_run_id
+        WHERE ja.source = 'data_repo' AND ja.source_ref = ? AND pr.pipeline_id = ?""",
+        (source_ref, pipeline_id),
+    )
+    return (await cursor.fetchone())[0]
+
+
+async def _store_file(db, run_id: int, source_ref: str, file_path: str, content: bytes) -> None:
+    await db.execute(
+        """INSERT INTO job_artifacts
+            (pipeline_run_id, source, source_ref, file_path, file_size, mime_type, content)
+        VALUES (?, 'data_repo', ?, ?, ?, ?, ?)""",
+        (run_id, source_ref, file_path, len(content), _guess_mime(file_path), content),
+    )
 
 
 async def _ingest_run_dirs(
@@ -210,11 +269,7 @@ async def _ingest_run_dirs(
             deferred += 1
             continue
 
-        cursor = await db.execute(
-            "SELECT COUNT(*) FROM job_artifacts WHERE source = 'data_repo' AND source_ref = ?",
-            (job_id,),
-        )
-        (stored_count,) = await cursor.fetchone()
+        stored_count = await _stored_count(db, pipeline_id, job_id)
 
         run_pk = await _run_pk_for_job(db, pipeline_id, job_id)
         if run_pk is None:
@@ -266,13 +321,7 @@ async def _ingest_run_dirs(
                     dir_path, rel_path, len(content),
                 )
                 continue
-            await db.execute(
-                """INSERT INTO job_artifacts
-                    (pipeline_run_id, source, source_ref, file_path, file_size, mime_type, content)
-                VALUES (?, 'data_repo', ?, ?, ?, ?, ?)""",
-                (run_pk, job_id, f"{dir_path}/{rel_path}", len(content),
-                 _guess_mime(rel_path), content),
-            )
+            await _store_file(db, run_pk, job_id, f"{dir_path}/{rel_path}", content)
             stored += 1
 
         await db.commit()
@@ -289,83 +338,102 @@ async def _ingest_run_dirs(
         )
 
 
-async def _ingest_legacy(
+async def _fetch_unit_tree(
+    client: httpx.AsyncClient,
+    encoded_path: str,
+    default_branch: str,
+    unit_path: str,
+) -> list[dict]:
+    """Fetch a directory unit's recursive tree, paginated."""
+    entries: list[dict] = []
+    page = 1
+    while page <= _MAX_TREE_PAGES:
+        resp = await client.get(
+            f"/projects/{encoded_path}/repository/tree",
+            params={
+                "path": unit_path, "recursive": "true",
+                "per_page": 100, "page": page, "ref": default_branch,
+            },
+        )
+        if resp.status_code != 200:
+            raise CollectionError(
+                f"Failed to fetch tree for data repo directory {unit_path} "
+                f"(page {page}): HTTP {resp.status_code}"
+            )
+        page_data = resp.json()
+        if not isinstance(page_data, list) or not page_data:
+            break
+        entries.extend(page_data)
+        if len(page_data) < 100:
+            break
+        page += 1
+    return entries
+
+
+async def _ingest_dir_units(
     db,
     client: httpx.AsyncClient,
     encoded_path: str,
     default_branch: str,
     pipeline: dict,
     run_id: int,
-    latest_sha: str,
+    units: list[str],
+    root_blobs: list[dict],
 ) -> None:
-    """Whole-repo ingestion for timestamp-layout data repos."""
+    """Ingest legacy timestamp-layout repos one directory at a time,
+    newest first, linked to the pipeline's latest run."""
     pipeline_id = pipeline["id"]
-    results_repo = pipeline.get("slug", pipeline_id)
+    slug = pipeline.get("slug")
+    stored_total = 0
 
-    tree: list[dict] = []
-    page = 1
-    while page <= _MAX_TREE_PAGES:
-        resp = await client.get(
-            f"/projects/{encoded_path}/repository/tree",
-            params={
-                "recursive": "true", "per_page": 100, "page": page,
-                "ref": default_branch,
-            },
-        )
-        if resp.status_code != 200:
-            raise CollectionError(
-                f"Failed to fetch tree for data repo {results_repo} "
-                f"(page {page}): HTTP {resp.status_code}"
+    root_stored = 0
+    if root_blobs and await _stored_count(db, pipeline_id, _ROOT_SOURCE_REF) == 0:
+        for entry in root_blobs:
+            content = await _fetch_raw(
+                client, encoded_path, entry["path"], default_branch
             )
-        page_data = resp.json()
-        if not isinstance(page_data, list) or not page_data:
-            break
-        tree.extend(page_data)
-        if len(page_data) < 100:
-            break
-        page += 1
+            if content is None or len(content) > MAX_FILE_SIZE:
+                continue
+            await _store_file(db, run_id, _ROOT_SOURCE_REF, entry["path"], content)
+            root_stored += 1
+        await db.commit()
+        if root_stored:
+            logger.info(
+                "Stored %d root data repo files for pipeline %s", root_stored, slug
+            )
 
-    files = [entry for entry in tree if entry["type"] == "blob"]
-    logger.info("Data repo %s: %d files in tree", results_repo, len(files))
-
-    if len(files) > _MAX_FILES:
-        logger.warning(
-            "Data repo %s has %d files — limiting to newest %d",
-            results_repo, len(files), _MAX_FILES,
-        )
-        files = files[-_MAX_FILES:]
-
-    # The full replacement set is in hand; only now drop the old artifacts.
-    await db.execute(
-        """DELETE FROM job_artifacts WHERE source = 'data_repo' AND pipeline_run_id IN (
-            SELECT id FROM pipeline_runs WHERE pipeline_id = ?
-        )""",
-        (pipeline_id,),
-    )
-
-    stored = 0
-    for entry in files:
-        file_path = entry["path"]
-        content = await _fetch_raw(client, encoded_path, file_path, default_branch)
-        if content is None:
+    deferred = 0
+    for unit_path in sorted(units, reverse=True):
+        if stored_total >= _MAX_FILES_PER_CYCLE:
+            deferred += 1
             continue
-        if len(content) > MAX_FILE_SIZE:
-            logger.debug("Skipping %s (%d bytes, exceeds limit)", file_path, len(content))
+        if await _stored_count(db, pipeline_id, unit_path) > 0:
             continue
-        await db.execute(
-            """INSERT INTO job_artifacts
-                (pipeline_run_id, source, source_ref, file_path, file_size, mime_type, content)
-            VALUES (?, 'data_repo', ?, ?, ?, ?, ?)""",
-            (run_id, latest_sha[:12], file_path, len(content),
-             _guess_mime(file_path), content),
-        )
-        stored += 1
 
-    await db.commit()
-    logger.info(
-        "Stored %d data repo files for pipeline %s (sha=%s)",
-        stored, pipeline.get("slug"), latest_sha[:8],
-    )
+        tree = await _fetch_unit_tree(client, encoded_path, default_branch, unit_path)
+        blobs = [entry for entry in tree if entry.get("type") == "blob"]
+        stored = 0
+        for blob in blobs:
+            content = await _fetch_raw(
+                client, encoded_path, blob["path"], default_branch
+            )
+            if content is None or len(content) > MAX_FILE_SIZE:
+                continue
+            await _store_file(db, run_id, unit_path, blob["path"], content)
+            stored += 1
+        await db.commit()
+        stored_total += stored
+        if stored:
+            logger.info(
+                "Stored %d data repo files for pipeline %s from %s",
+                stored, slug, unit_path,
+            )
+
+    if deferred:
+        logger.info(
+            "%d data repo dir(s) deferred to a later cycle (cap is %d files/cycle)",
+            deferred, _MAX_FILES_PER_CYCLE,
+        )
 
 
 async def collect_data_repo(db, pipeline: dict) -> None:
@@ -429,7 +497,9 @@ async def collect_data_repo(db, pipeline: dict) -> None:
             return
         run_id = run_row[0]
 
-        run_dirs = await _list_run_dirs(client, encoded_path, default_branch)
+        run_dirs, units, root_blobs = await _scan_layout(
+            client, encoded_path, default_branch
+        )
         if run_dirs:
             await _ingest_run_dirs(
                 db, client, encoded_path, default_branch, pipeline, run_dirs
@@ -437,30 +507,12 @@ async def collect_data_repo(db, pipeline: dict) -> None:
             await _set_data_repo_sha(db, pipeline_id, latest_sha)
             return
 
-        # Legacy whole-repo layout, gated on the last processed commit.
-        cursor = await db.execute(
-            "SELECT last_data_repo_sha FROM collector_state WHERE pipeline_id = ?",
-            (pipeline_id,),
+        # Legacy timestamp layout: presence-keyed like the run-dir layout,
+        # so units deferred by the per-cycle cap are picked up on the next
+        # cycle even when the repo has not changed.
+        await _ingest_dir_units(
+            db, client, encoded_path, default_branch, pipeline, run_id,
+            units, root_blobs,
         )
-        state = await cursor.fetchone()
-        if state and state[0] == latest_sha:
-            # SHA unchanged — re-link existing artifacts to the latest run
-            # so they stay visible as new pipeline runs are created
-            await db.execute(
-                """UPDATE job_artifacts SET pipeline_run_id = ?
-                WHERE source = 'data_repo' AND pipeline_run_id IN (
-                    SELECT id FROM pipeline_runs WHERE pipeline_id = ?
-                ) AND pipeline_run_id != ?""",
-                (run_id, pipeline_id, run_id),
-            )
-            await db.commit()
-            logger.debug(
-                "Data repo %s unchanged (sha=%s), re-linked to run %s",
-                results_repo, latest_sha[:8], run_id,
-            )
-            return
-
-        await _ingest_legacy(
-            db, client, encoded_path, default_branch, pipeline, run_id, latest_sha
-        )
+        await _relink_to_latest_run(db, pipeline_id, run_id)
         await _set_data_repo_sha(db, pipeline_id, latest_sha)

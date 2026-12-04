@@ -264,3 +264,29 @@ Validation:
 - Ops notes: killed a wedged uvicorn reload worker (stuck in shutdown with
   two cycles in flight); `data/observatory.db` is now 35GB (artifact blobs);
   /tmp tmpfs quota was exhausted by a partial DB copy — removed.
+
+## 2026-12-04 — Per-directory ingestion for legacy data repos; wire up epics + test gen
+
+- Replaced the whole-repo legacy data repo mode (1,000-entry tree window,
+  500-file arbitrary slice, delete-and-replace) with per-directory
+  ingestion: each top-level timestamp dir is one unit, ingested newest
+  first, presence-keyed and idempotent, capped at 2,000 files/cycle,
+  linked to the pipeline's latest run. Timestamp dirs are found at the
+  root or under a single grouping dir (RHAISTRAT/RHAIRFE); loose root
+  files are stored once. The sha gate was dropped for this mode so
+  cap-deferred units progress on every cycle.
+- Wired up `epic-decomposer → epic-decomposer-results` and
+  `test-plan-generator → test-plans-data` in `pipeline_artifact_config`;
+  purged rfe-assessor's stale whole-repo slice for re-ingestion.
+- Tests: 13 in `test_collector_data_repo.py` (per-dir units, root blobs,
+  file-cap deferral, idempotency, failure semantics). Full suite 443
+  passed.
+- Backfill state after three cycles: strat 69 run dirs/2,639 files;
+  epic 70 units/4,018; testgen 178 units/4,026 (complete); rfe-assessor
+  5 units/4,002; rfe-autofixer 105 units/4,156. Remaining history
+  accumulates at ≤2,000 files/pipeline/cycle on each (daily or manual)
+  cycle. 18,841 data_repo rows total, zero duplicates.
+- Ops notes: multiple uvicorn reloads during development left a
+  lingering worker running intermediate code (duplicate root-blob rows;
+  deduped). System suspend/resume stepped the clock, which made log
+  timestamps non-monotonic for a while. `data/observatory.db` now ~36GB.
