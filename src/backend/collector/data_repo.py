@@ -396,6 +396,11 @@ async def _fetch_unit_tree(
         if len(page_data) < 100:
             break
         page += 1
+    if page > _MAX_TREE_PAGES:
+        logger.warning(
+            "Data repo unit %s exceeds %d tree entries — stored partially",
+            unit_path, _MAX_TREE_PAGES * 100,
+        )
     return entries
 
 
