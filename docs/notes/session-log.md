@@ -232,3 +232,35 @@ Validation:
 - Checked against a Model Relay Messages endpoint: both scripts' clients
   answered on `claude-sonnet-4-6`.
 - `uv run --extra dev python -m pytest -q` — 393 passed
+
+## 2026-12-03 — Data repo collector: run-dir layout, failure semantics, cycle lock
+
+- Diagnosed why strat-pipeline/rfe-autofixer showed "data repo unchanged,
+  re-linked" with zero stored artifacts: `collect_data_repo` treated fetch
+  failures as empty success, deleted old artifacts before fetching
+  replacements, and still advanced `last_data_repo_sha` — the October token
+  outage permanently wiped both pipelines' data repo artifacts.
+- Rewrote `collector/data_repo.py`:
+  - raises `CollectionError` on fetch failures; sha only advances on success;
+    legacy path fetches the tree before deleting old artifacts
+  - supports the new `strat-publication-v1` run-dir layout
+    (`RHAISTRAT/run-gitlab-job-<gitlab job id>/` + `.publication.json`
+    manifest): dirs are linked to the run that produced them (via ci_job
+    source_ref), checksums verified, ingestion is presence-keyed and
+    idempotent, capped at 25 new dirs/cycle
+  - legacy timestamp layouts keep whole-repo behavior
+- Added `asyncio.Lock` in `collector/scheduler.py` serializing collector
+  cycles — verification caught two concurrent cycles (reload + manual
+  trigger) double-ingesting run dirs; duplicates were deduped in place.
+- New tests: `src/tests/test_collector_data_repo.py` (10). Full suite 440
+  passed.
+- Recovered strat-pipeline data: 68/69 run dirs, 2,622 files linked to their
+  true runs (one dir has no collected run). Bugs moved to
+  `docs/bugs/fixed/`.
+- Known limitation (documented): `rfe-autofixer-results` stores 0 files —
+  its recursive tree yields 1,000 directory entries before the first blob,
+  so the legacy 10-page cap never reaches a file. It never had data repo
+  artifacts; needs a run-dir layout upstream or a per-directory strategy.
+- Ops notes: killed a wedged uvicorn reload worker (stuck in shutdown with
+  two cycles in flight); `data/observatory.db` is now 35GB (artifact blobs);
+  /tmp tmpfs quota was exhausted by a partial DB copy — removed.

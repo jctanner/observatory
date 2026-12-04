@@ -31,8 +31,22 @@ def _collection_since(state: dict | None) -> datetime | None:
     return checkpoint - _CHECKPOINT_OVERLAP
 
 
+# Serializes collector cycles: the scheduler loop, manual triggers, and
+# app reloads must never run cycles concurrently (they share one DB
+# connection and would race on checkpoint/artifact writes).
+_cycle_lock = asyncio.Lock()
+
+
 async def run_collector_cycle(db, *, full_scan: bool = False) -> None:
     """Run one collection cycle across all registered pipelines."""
+    if _cycle_lock.locked():
+        logger.info("Collector cycle already in progress — skipping")
+        return
+    async with _cycle_lock:
+        await _run_collector_cycle_locked(db, full_scan=full_scan)
+
+
+async def _run_collector_cycle_locked(db, *, full_scan: bool = False) -> None:
     logger.info("Collector cycle starting%s", " (full scan)" if full_scan else "")
 
     cursor = await db.execute("SELECT * FROM pipelines")
