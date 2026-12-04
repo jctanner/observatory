@@ -20,6 +20,7 @@ failures raise ``CollectionError`` so the scheduler can surface them;
 ``last_data_repo_sha`` is only advanced after a successful cycle.
 """
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -45,7 +46,12 @@ _MAX_LIST_PAGES = 20
 _MAX_ROOT_DESCENTS = 5
 _MAX_TREE_PAGES = 10
 _MAX_NEW_RUN_DIRS_PER_CYCLE = 25
-_MAX_FILES_PER_CYCLE = 2000
+_MAX_FILES_PER_CYCLE = 10000
+
+# Raw file fetches run concurrently (bounded) to keep large backfills
+# practical; ~5 in flight stays well under GitLab's per-token rate limit.
+_FETCH_CONCURRENCY = 5
+_FETCH_CHUNK = 50
 
 
 def _api_base(repo_url: str) -> str:
@@ -164,6 +170,29 @@ async def _fetch_raw(
             f"Failed to fetch data repo file {file_path}: HTTP {resp.status_code}"
         )
     return resp.content
+
+
+async def _fetch_files(
+    client: httpx.AsyncClient,
+    encoded_path: str,
+    default_branch: str,
+    paths: list[str],
+) -> list[bytes | None]:
+    """Fetch raw file contents concurrently (bounded); None per 404.
+    Raises the first fetch error so a failed cycle makes no progress."""
+    sem = asyncio.Semaphore(_FETCH_CONCURRENCY)
+
+    async def _one(path: str) -> bytes | None:
+        async with sem:
+            return await _fetch_raw(client, encoded_path, path, default_branch)
+
+    results = await asyncio.gather(
+        *(_one(p) for p in paths), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return results
 
 
 async def _resolve_default_branch(
@@ -413,14 +442,17 @@ async def _ingest_dir_units(
         tree = await _fetch_unit_tree(client, encoded_path, default_branch, unit_path)
         blobs = [entry for entry in tree if entry.get("type") == "blob"]
         stored = 0
-        for blob in blobs:
-            content = await _fetch_raw(
-                client, encoded_path, blob["path"], default_branch
+        for chunk_start in range(0, len(blobs), _FETCH_CHUNK):
+            chunk = blobs[chunk_start:chunk_start + _FETCH_CHUNK]
+            contents = await _fetch_files(
+                client, encoded_path, default_branch,
+                [blob["path"] for blob in chunk],
             )
-            if content is None or len(content) > MAX_FILE_SIZE:
-                continue
-            await _store_file(db, run_id, unit_path, blob["path"], content)
-            stored += 1
+            for blob, content in zip(chunk, contents):
+                if content is None or len(content) > MAX_FILE_SIZE:
+                    continue
+                await _store_file(db, run_id, unit_path, blob["path"], content)
+                stored += 1
         await db.commit()
         stored_total += stored
         if stored:
