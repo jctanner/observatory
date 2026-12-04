@@ -192,6 +192,35 @@ Validation:
 - `npm run build` — passed with the existing Vite chunk-size warning
 - `./.venv/bin/python -m py_compile src/backend/crud/claim_reports.py scripts/export-claim-assurance-report.py` — passed
 
+## 2026-10-28 — Fix collector silent failures / checkpoint advance
+
+- Diagnosed expired gitlab.com credential (PAT rejected by GitLab, 401);
+  user rotated it via the credentials API — collection healthy again.
+- Fixed `docs/bugs/open/collector-silent-failures-advance-checkpoint.md`:
+  - `collector/base.py`: new `CollectionError` (failed fetch ≠ empty result)
+  - `collector/gitlab.py`, `collector/github.py`: raise `CollectionError` on
+    non-200 / malformed / httpx errors instead of `return []`
+  - `collector/scheduler.py`: failed cycles record `last_error`, increment
+    `consecutive_failures`, and no longer advance `last_collected_at`, so
+    recovery re-scans the outage window
+  - `routers/collector.py`: background cycles spawned with strong task
+    references + exception logging (fixes the full-scan stall)
+- Tests: scheduler failure-semantics tests added (checkpoint freeze, failure
+  counting, expired-token → recovery → backfill); gitlab/github error-path
+  tests updated to expect `CollectionError`. Full suite 428 passed.
+- Filed `docs/bugs/open/collector-state-last-run-external-id-null.md`.
+- Pending: one-off `POST /api/collector/run/full` to backfill the
+  epic-decomposer Oct 22–27 gap.
+- DeepSeek review of the fix (approve-with-nits): addressed jobs-fetch
+  silent failure on filtered pipelines, JSON/body-shape validation raising
+  CollectionError, dead code in _resolve_project_id, 403 message wording,
+  NULL consecutive_failures safety, artifact-scrape moved out of the
+  collection try, full-scan flag-forwarding + jobs-fetch failure tests.
+  Full suite 430 passed.
+- Filed docs/bugs/open/collector-recovery-window-one-page-truncation.md
+  (review finding #2: one-page incremental cap defeats gap recovery for
+  outages larger than one page).
+
 ## 2026-12-02 — claim scripts can use an inference gateway
 
 - `scripts/extract-claims.py` and `scripts/verify-claims.py` select the model

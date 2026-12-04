@@ -126,7 +126,7 @@ function Collector() {
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
   const [logLevelFilter, setLogLevelFilter] = useState<LogLevel>("ALL");
   const [logSearch, setLogSearch] = useState("");
-  const [logLiveTail, setLogLiveTail] = useState(false);
+  const [logLiveTail, setLogLiveTail] = useState(true);
   const [logAutoScroll, setLogAutoScroll] = useState(true);
   const logViewerRef = useRef<HTMLDivElement>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -252,12 +252,13 @@ function Collector() {
 
   /* ---------- Manual trigger ---------- */
 
-  const triggerCollector = async () => {
+  const triggerCollector = async (fullScan = false) => {
     setTriggerMsg(null);
     try {
-      const res = await fetch("/api/collector/run", { method: "POST" });
+      const endpoint = fullScan ? "/api/collector/run/full" : "/api/collector/run";
+      const res = await fetch(endpoint, { method: "POST" });
       if (res.status === 202 || res.ok) {
-        setTriggerMsg("Triggered");
+        setTriggerMsg(fullScan ? "Full history scan triggered" : "Triggered");
       } else {
         setTriggerMsg(`Failed (${res.status})`);
       }
@@ -303,7 +304,7 @@ function Collector() {
   /* ================================================================ */
 
   return (
-    <div>
+    <div className="h-[calc(100vh-112px)] flex flex-col overflow-hidden">
       {/* ============================================================ */}
       {/* Header                                                        */}
       {/* ============================================================ */}
@@ -330,6 +331,13 @@ function Collector() {
             onClick={() => void triggerCollector()}
           >
             Run Collector Now
+          </button>
+          <button
+            className="text-sm font-medium px-4 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700 transition-all cursor-pointer"
+            onClick={() => void triggerCollector(true)}
+            title="Fetch all available run history. This may take longer and use more API quota."
+          >
+            Rescan Run History
           </button>
           {triggerMsg && (
             <span className="text-sm text-emerald-600 dark:text-emerald-400 font-medium">{triggerMsg}</span>
@@ -490,7 +498,7 @@ function Collector() {
       {/* ============================================================ */}
       {/* Collector Logs                                                */}
       {/* ============================================================ */}
-      <div className="mt-8">
+      <div className="mt-8 flex min-h-0 flex-1 flex-col">
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Collector Logs</h2>
         </div>
@@ -538,7 +546,7 @@ function Collector() {
           </button>
         </div>
 
-        <div className="bg-slate-900 text-slate-200 rounded-xl p-4 font-mono text-xs max-h-96 overflow-y-auto" ref={logViewerRef}>
+        <div className="min-h-0 flex-1 bg-slate-900 text-slate-200 rounded-xl p-4 font-mono text-xs overflow-y-auto" ref={logViewerRef}>
           {filteredLogs.length === 0 ? (
             <div className="text-slate-500 text-center py-8">No log entries to display.</div>
           ) : (

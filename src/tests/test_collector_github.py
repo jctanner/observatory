@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from backend.collector.base import CollectionError
 from backend.collector.github import GitHubCollector, _map_status, _parse_owner_repo
 
 
@@ -119,22 +120,19 @@ async def test_collect_runs_success():
 
 
 @pytest.mark.asyncio
-async def test_collect_runs_empty_token(caplog):
-    """collect_runs should return empty list and warn when token is empty."""
+async def test_collect_runs_empty_token():
+    """collect_runs raises CollectionError when token is empty."""
     with patch("backend.config.settings") as mock_settings:
         mock_settings.github_token = ""
 
         collector = GitHubCollector()
-        with caplog.at_level(logging.WARNING):
-            runs = await collector.collect_runs(db=None, pipeline=SAMPLE_PIPELINE)
-
-    assert runs == []
-    assert any("No GitHub token configured" in msg for msg in caplog.messages)
+        with pytest.raises(CollectionError, match="GitHub token is not configured"):
+            await collector.collect_runs(db=None, pipeline=SAMPLE_PIPELINE)
 
 
 @pytest.mark.asyncio
 async def test_collect_runs_api_error():
-    """collect_runs should handle non-200 responses gracefully."""
+    """collect_runs raises CollectionError on non-200 responses."""
     mock_response = _make_mock_response(
         status_code=500,
         headers={"x-ratelimit-remaining": "50"},
@@ -151,14 +149,13 @@ async def test_collect_runs_api_error():
         mock_settings.github_token = "ghp_test_token_123"
 
         collector = GitHubCollector()
-        runs = await collector.collect_runs(db=None, pipeline=SAMPLE_PIPELINE)
-
-    assert runs == []
+        with pytest.raises(CollectionError, match="GitHub API returned status 500"):
+            await collector.collect_runs(db=None, pipeline=SAMPLE_PIPELINE)
 
 
 @pytest.mark.asyncio
 async def test_collect_runs_rate_limited():
-    """collect_runs should handle 403 (rate limit) gracefully."""
+    """collect_runs raises CollectionError on 403 (rate limit / permissions)."""
     mock_response = _make_mock_response(
         status_code=403,
         headers={"x-ratelimit-remaining": "0"},
@@ -175,14 +172,13 @@ async def test_collect_runs_rate_limited():
         mock_settings.github_token = "ghp_test_token_123"
 
         collector = GitHubCollector()
-        runs = await collector.collect_runs(db=None, pipeline=SAMPLE_PIPELINE)
-
-    assert runs == []
+        with pytest.raises(CollectionError, match="rate limit or credential"):
+            await collector.collect_runs(db=None, pipeline=SAMPLE_PIPELINE)
 
 
 @pytest.mark.asyncio
 async def test_collect_runs_http_exception():
-    """collect_runs should handle httpx exceptions gracefully."""
+    """collect_runs raises CollectionError on httpx exceptions."""
     import httpx
 
     mock_client = AsyncMock()
@@ -195,9 +191,8 @@ async def test_collect_runs_http_exception():
         mock_settings.github_token = "ghp_test_token_123"
 
         collector = GitHubCollector()
-        runs = await collector.collect_runs(db=None, pipeline=SAMPLE_PIPELINE)
-
-    assert runs == []
+        with pytest.raises(CollectionError, match="HTTP error fetching workflow runs"):
+            await collector.collect_runs(db=None, pipeline=SAMPLE_PIPELINE)
 
 
 @pytest.mark.asyncio
@@ -257,16 +252,15 @@ def test_parse_owner_repo_invalid():
 
 @pytest.mark.asyncio
 async def test_collect_runs_invalid_repo_url():
-    """collect_runs should return empty list for invalid repo_url."""
+    """collect_runs raises CollectionError for invalid repo_url."""
     pipeline = {**SAMPLE_PIPELINE, "repo_url": "https://github.com/bad"}
 
     with patch("backend.config.settings") as mock_settings:
         mock_settings.github_token = "ghp_test_token_123"
 
         collector = GitHubCollector()
-        runs = await collector.collect_runs(db=None, pipeline=pipeline)
-
-    assert runs == []
+        with pytest.raises(CollectionError, match="Invalid repo_url"):
+            await collector.collect_runs(db=None, pipeline=pipeline)
 
 
 # ---------------------------------------------------------------------------
@@ -404,3 +398,32 @@ async def test_github_checkpoint_is_sent_to_workflow_runs_api():
         "per_page": 20,
         "created": ">=2026-06-01",
     }
+
+
+@pytest.mark.asyncio
+async def test_github_full_scan_paginates_all_workflow_runs():
+    first_page = [
+        {**SAMPLE_WORKFLOW_RUNS["workflow_runs"][0], "id": 10000 + index}
+        for index in range(100)
+    ]
+    last_page = [{**SAMPLE_WORKFLOW_RUNS["workflow_runs"][0], "id": 20000}]
+    mock_client = AsyncMock()
+    mock_client.get.side_effect = [
+        _make_mock_response(json_data={"workflow_runs": first_page}),
+        _make_mock_response(json_data={"workflow_runs": last_page}),
+    ]
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch("backend.config.settings") as mock_settings, \
+         patch("backend.collector.github.httpx.AsyncClient", return_value=mock_client):
+        mock_settings.github_token = "ghp_test_token_123"
+        runs = await GitHubCollector().collect_runs(
+            db=None, pipeline=SAMPLE_PIPELINE, full_scan=True,
+        )
+
+    assert len(runs) == 101
+    assert [call.kwargs["params"] for call in mock_client.get.call_args_list] == [
+        {"per_page": 100, "page": 1},
+        {"per_page": 100, "page": 2},
+    ]

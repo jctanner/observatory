@@ -31,9 +31,9 @@ def _collection_since(state: dict | None) -> datetime | None:
     return checkpoint - _CHECKPOINT_OVERLAP
 
 
-async def run_collector_cycle(db) -> None:
+async def run_collector_cycle(db, *, full_scan: bool = False) -> None:
     """Run one collection cycle across all registered pipelines."""
-    logger.info("Collector cycle starting")
+    logger.info("Collector cycle starting%s", " (full scan)" if full_scan else "")
 
     cursor = await db.execute("SELECT * FROM pipelines")
     pipelines = await cursor.fetchall()
@@ -58,7 +58,12 @@ async def run_collector_cycle(db) -> None:
             runs = await collector.collect_runs(
                 db,
                 pipeline_dict,
-                since=_collection_since(dict(state_row) if state_row else None),
+                since=(
+                    None
+                    if full_scan
+                    else _collection_since(dict(state_row) if state_row else None)
+                ),
+                full_scan=full_scan,
             )
 
             # Upsert each run into pipeline_runs
@@ -110,44 +115,47 @@ async def run_collector_cycle(db) -> None:
                 len(runs),
             )
 
-            # --- Artifact scraping for runs not yet processed ---
+        except Exception as exc:
+            logger.exception("Pipeline %s: collection failed", slug)
+
+            # Deliberately do not advance last_collected_at: recovery must
+            # re-scan the outage window.
+            state_cursor = await db.execute(
+                "SELECT consecutive_failures FROM collector_state WHERE pipeline_id = ?",
+                (pipeline_id,),
+            )
+            state_row = await state_cursor.fetchone()
+            prev_failures = (
+                (dict(state_row)["consecutive_failures"] or 0) if state_row else 0
+            )
+
+            try:
+                await upsert_collector_state(
+                    db,
+                    pipeline_id,
+                    last_error=f"{type(exc).__name__}: {exc}",
+                    consecutive_failures=prev_failures + 1,
+                )
+            except Exception:
+                logger.exception("Failed to update collector_state for pipeline %s", slug)
+            continue
+
+        # Outside the collection try: a failure here must not mark the cycle
+        # failed after the checkpoint already advanced.
+        try:
             artifact_errors = await _scrape_pending_artifacts(db, pipeline_dict)
             if artifact_errors:
                 logger.warning(
                     "Pipeline %s: %d artifact scrape error(s): %s",
                     slug, len(artifact_errors), "; ".join(artifact_errors[:3]),
                 )
-
-            # --- Data repo collection ---
-            try:
-                await collect_data_repo(db, pipeline_dict)
-            except Exception:
-                logger.exception("Pipeline %s: data repo collection failed", slug)
-
         except Exception:
-            logger.exception("Pipeline %s: collection failed", slug)
+            logger.exception("Pipeline %s: artifact scraping failed", slug)
 
-            # Fetch current consecutive_failures to increment
-            state_cursor = await db.execute(
-                "SELECT consecutive_failures FROM collector_state WHERE pipeline_id = ?",
-                (pipeline_id,),
-            )
-            state_row = await state_cursor.fetchone()
-            prev_failures = dict(state_row)["consecutive_failures"] if state_row else 0
-
-            try:
-                import traceback
-
-                error_text = traceback.format_exc()
-                await upsert_collector_state(
-                    db,
-                    pipeline_id,
-                    last_collected_at=datetime.now(timezone.utc).isoformat(),
-                    last_error=error_text,
-                    consecutive_failures=prev_failures + 1,
-                )
-            except Exception:
-                logger.exception("Failed to update collector_state for pipeline %s", slug)
+        try:
+            await collect_data_repo(db, pipeline_dict)
+        except Exception:
+            logger.exception("Pipeline %s: data repo collection failed", slug)
 
     logger.info("Collector cycle complete")
 

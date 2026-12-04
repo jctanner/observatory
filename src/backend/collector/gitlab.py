@@ -8,7 +8,7 @@ from urllib.parse import quote_plus, urlparse
 import httpx
 
 import backend.config
-from backend.collector.base import PlatformCollector
+from backend.collector.base import CollectionError, PlatformCollector
 from backend.collector.job_filter import has_job_filters, matches_job_filter, parse_job_filters
 
 logger = logging.getLogger(__name__)
@@ -86,6 +86,7 @@ class GitLabCollector(PlatformCollector):
         pipeline: dict,
         *,
         since: datetime | None = None,
+        full_scan: bool = False,
     ) -> list[dict]:
         # Try DB credential first, then fall back to env var
         token = None
@@ -100,17 +101,14 @@ class GitLabCollector(PlatformCollector):
             token = backend.config.settings.gitlab_token
 
         if not token:
-            logger.warning(
-                "GitLab token is not configured (OBSERVATORY_GITLAB_TOKEN). "
-                "Skipping collection for pipeline %s.",
-                pipeline.get("slug", "?"),
+            raise CollectionError(
+                "GitLab token is not configured (no DB credential, "
+                "OBSERVATORY_GITLAB_TOKEN unset)"
             )
-            return []
 
         repo_url = pipeline.get("repo_url", "")
         if not repo_url:
-            logger.error("Pipeline %s has no repo_url", pipeline.get("slug", "?"))
-            return []
+            raise CollectionError(f"Pipeline {pipeline.get('slug', '?')} has no repo_url")
 
         base_url = _gitlab_base_url(repo_url)
         headers = {"PRIVATE-TOKEN": token}
@@ -125,8 +123,6 @@ class GitLabCollector(PlatformCollector):
             project_id = pipeline.get("platform_project_id")
             if not project_id:
                 project_id = await self._resolve_project_id(client, pipeline, db)
-                if not project_id:
-                    return []
 
             # --- Parse job filters ---
             jobs_list, patterns_list = parse_job_filters(pipeline)
@@ -139,6 +135,7 @@ class GitLabCollector(PlatformCollector):
                 patterns_list=patterns_list,
                 filtering=filtering,
                 since=since,
+                full_scan=full_scan,
             )
 
     async def _resolve_project_id(
@@ -146,7 +143,7 @@ class GitLabCollector(PlatformCollector):
         client: httpx.AsyncClient,
         pipeline: dict,
         db,
-    ) -> str | None:
+    ) -> str:
         """Resolve and persist the GitLab numeric project ID."""
         repo_url = pipeline["repo_url"]
         project_path = _project_path_from_url(repo_url)
@@ -163,16 +160,18 @@ class GitLabCollector(PlatformCollector):
             await self._check_rate_limit(resp)
 
             if resp.status_code != 200:
-                logger.error(
-                    "Failed to resolve GitLab project ID for %r: HTTP %d — %s",
-                    project_path,
-                    resp.status_code,
-                    resp.text[:200],
+                raise CollectionError(
+                    f"Failed to resolve GitLab project ID for {project_path!r}: "
+                    f"HTTP {resp.status_code} — {resp.text[:200]}"
                 )
-                return None
 
             data = resp.json()
-            project_id = str(data["id"])
+            try:
+                project_id = str(data["id"])
+            except (KeyError, TypeError) as exc:
+                raise CollectionError(
+                    f"Malformed project response for {project_path!r}: missing 'id'"
+                ) from exc
 
             # Persist to the pipelines table
             await db.execute(
@@ -188,13 +187,16 @@ class GitLabCollector(PlatformCollector):
             )
             return project_id
 
+        except CollectionError:
+            raise
         except httpx.HTTPError as exc:
-            logger.error(
-                "HTTP error resolving GitLab project ID for %r: %s",
-                project_path,
-                exc,
-            )
-            return None
+            raise CollectionError(
+                f"HTTP error resolving GitLab project ID for {project_path!r}: {exc}"
+            ) from exc
+        except ValueError as exc:
+            raise CollectionError(
+                f"Malformed JSON resolving GitLab project ID for {project_path!r}: {exc}"
+            ) from exc
 
     async def _fetch_pipelines(
         self,
@@ -206,15 +208,16 @@ class GitLabCollector(PlatformCollector):
         patterns_list: list[str] | None = None,
         filtering: bool = False,
         since: datetime | None = None,
+        full_scan: bool = False,
     ) -> list[dict]:
         """Fetch recent pipelines from the GitLab API and return mapped run dicts."""
         jobs_list = jobs_list or []
         patterns_list = patterns_list or []
 
-        max_pages = 1
         pipelines_data: list[dict] = []
 
-        for page in range(1, max_pages + 1):
+        page = 1
+        while True:
             try:
                 params = {
                     "ref": "main",
@@ -232,33 +235,34 @@ class GitLabCollector(PlatformCollector):
                 await self._check_rate_limit(resp)
 
                 if resp.status_code != 200:
-                    logger.error(
-                        "Failed to fetch pipelines for project %s: HTTP %d — %s",
-                        project_id,
-                        resp.status_code,
-                        resp.text[:200],
+                    raise CollectionError(
+                        f"Failed to fetch pipelines for project {project_id}: "
+                        f"HTTP {resp.status_code} — {resp.text[:200]}"
                     )
-                    return []
 
                 page_data = resp.json()
                 if not isinstance(page_data, list):
-                    logger.error(
-                        "Unexpected response format from GitLab pipelines endpoint: %s",
-                        type(page_data).__name__,
+                    raise CollectionError(
+                        "Unexpected response format from GitLab pipelines endpoint: "
+                        f"{type(page_data).__name__}"
                     )
-                    return []
 
                 pipelines_data.extend(page_data)
-                if len(page_data) < 100:
+                if not full_scan or len(page_data) < 100:
                     break
+                page += 1
 
+            except CollectionError:
+                raise
             except httpx.HTTPError as exc:
-                logger.error(
-                    "HTTP error fetching pipelines for project %s: %s",
-                    project_id,
-                    exc,
-                )
-                return []
+                raise CollectionError(
+                    f"HTTP error fetching pipelines for project {project_id}: {exc}"
+                ) from exc
+            except ValueError as exc:
+                raise CollectionError(
+                    f"Malformed JSON from GitLab pipelines endpoint "
+                    f"for project {project_id}: {exc}"
+                ) from exc
 
         runs: list[dict] = []
         skipped_count = 0
@@ -346,7 +350,8 @@ class GitLabCollector(PlatformCollector):
 
         Each returned dict has keys ``name``, ``status``, ``started_at``,
         and ``finished_at`` so callers can use job-level timing and status.
-        Returns an empty list when no jobs match or on error.
+        Returns an empty list when no jobs match; fetch failures raise
+        ``CollectionError`` so the caller cannot mistake them for a no-match.
         """
         logger.debug(
             "Checking jobs for pipeline %s against filters: jobs=%s, patterns=%s",
@@ -359,15 +364,17 @@ class GitLabCollector(PlatformCollector):
             await self._check_rate_limit(resp)
 
             if resp.status_code != 200:
-                logger.warning(
-                    "Failed to fetch jobs for pipeline %s: HTTP %d",
-                    pipeline_id, resp.status_code,
+                raise CollectionError(
+                    f"Failed to fetch jobs for pipeline {pipeline_id}: "
+                    f"HTTP {resp.status_code}"
                 )
-                return []
 
             jobs_data = resp.json()
             if not isinstance(jobs_data, list):
-                return []
+                raise CollectionError(
+                    f"Unexpected response format from GitLab jobs endpoint "
+                    f"for pipeline {pipeline_id}: {type(jobs_data).__name__}"
+                )
 
             matched: list[dict] = []
             for job in jobs_data:
@@ -393,14 +400,16 @@ class GitLabCollector(PlatformCollector):
 
             return matched
 
+        except CollectionError:
+            raise
         except httpx.HTTPError as exc:
-            logger.warning(
-                "HTTP error fetching jobs for pipeline %s: %s",
-                pipeline_id, exc,
-            )
-            return []
-
-        return None
+            raise CollectionError(
+                f"HTTP error fetching jobs for pipeline {pipeline_id}: {exc}"
+            ) from exc
+        except ValueError as exc:
+            raise CollectionError(
+                f"Malformed JSON from GitLab jobs endpoint for pipeline {pipeline_id}: {exc}"
+            ) from exc
 
     async def _resolve_pipeline_status_from_detail(
         self,

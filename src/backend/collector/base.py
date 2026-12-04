@@ -2,6 +2,14 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 
 
+class CollectionError(Exception):
+    """A collection fetch failed (auth, HTTP, or malformed response).
+
+    Raised by collectors so the scheduler can record the failure and keep
+    the incremental checkpoint frozen — an empty result is not a failure.
+    """
+
+
 class PlatformCollector(ABC):
     @abstractmethod
     async def collect_runs(
@@ -10,6 +18,7 @@ class PlatformCollector(ABC):
         pipeline: dict,
         *,
         since: datetime | None = None,
+        full_scan: bool = False,
     ) -> list[dict]:
         """Fetch recent runs for a pipeline.
 
@@ -18,6 +27,7 @@ class PlatformCollector(ABC):
             duration_seconds, status, ref, web_url.
         ``since`` is an inclusive checkpoint supplied by the scheduler.  The
         platform collector may use it to avoid fetching already completed runs.
+        ``full_scan`` requests pagination across all available run history.
         """
         ...
 

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from backend.collector.base import CollectionError
 from backend.collector.gitlab import GitLabCollector, _STATUS_MAP, _compute_duration, _project_path_from_url
 from backend.database import get_db
 
@@ -255,8 +256,31 @@ async def test_gitlab_uses_existing_project_id(client):
 
 
 @pytest.mark.asyncio
-async def test_gitlab_empty_token_returns_empty(client, caplog):
-    """If gitlab_token is empty, return empty list and log a warning."""
+async def test_gitlab_full_scan_paginates_all_pipeline_runs():
+    first_page = [
+        {**GITLAB_PIPELINE_RESPONSE_TERMINAL[0], "id": 100000 + index}
+        for index in range(100)
+    ]
+    last_page = [{**GITLAB_PIPELINE_RESPONSE_TERMINAL[0], "id": 200000}]
+    mock_client = _build_mock_client([
+        _make_mock_response(200, first_page),
+        _make_mock_response(200, last_page),
+    ])
+
+    runs = await GitLabCollector()._fetch_pipelines(
+        mock_client,
+        project_id="77777",
+        repo_url=SAMPLE_PIPELINE["repo_url"],
+        full_scan=True,
+    )
+
+    assert len(runs) == 101
+    assert [call.kwargs["params"]["page"] for call in mock_client.get.call_args_list] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_gitlab_empty_token_raises(client):
+    """If gitlab_token is empty, raise CollectionError so the cycle is marked failed."""
     pid = await _seed_pipeline(client)
     db = await get_db()
 
@@ -267,16 +291,13 @@ async def test_gitlab_empty_token_returns_empty(client, caplog):
         mock_config.settings.gitlab_token = ""
 
         collector = GitLabCollector()
-        with caplog.at_level(logging.WARNING):
-            runs = await collector.collect_runs(db, pipeline)
-
-    assert runs == []
-    assert "GitLab token is not configured" in caplog.text
+        with pytest.raises(CollectionError, match="GitLab token is not configured"):
+            await collector.collect_runs(db, pipeline)
 
 
 @pytest.mark.asyncio
-async def test_gitlab_api_error_handled_gracefully(client, caplog):
-    """API errors should be logged, not crash."""
+async def test_gitlab_api_error_raises(client):
+    """API errors raise CollectionError so the cycle is marked failed."""
     pid = await _seed_pipeline(client)
     db = await get_db()
 
@@ -296,16 +317,13 @@ async def test_gitlab_api_error_handled_gracefully(client, caplog):
             MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
 
             collector = GitLabCollector()
-            with caplog.at_level(logging.ERROR):
-                runs = await collector.collect_runs(db, pipeline)
-
-    assert runs == []
-    assert "Failed to resolve GitLab project ID" in caplog.text
+            with pytest.raises(CollectionError, match="Failed to resolve GitLab project ID"):
+                await collector.collect_runs(db, pipeline)
 
 
 @pytest.mark.asyncio
-async def test_gitlab_pipelines_endpoint_error(client, caplog):
-    """If the pipelines list endpoint errors, return empty and log."""
+async def test_gitlab_pipelines_endpoint_error(client):
+    """If the pipelines list endpoint errors, raise CollectionError."""
     pid = await _seed_pipeline(client)
     db = await get_db()
 
@@ -328,16 +346,13 @@ async def test_gitlab_pipelines_endpoint_error(client, caplog):
             MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
 
             collector = GitLabCollector()
-            with caplog.at_level(logging.ERROR):
-                runs = await collector.collect_runs(db, pipeline)
-
-    assert runs == []
-    assert "Failed to fetch pipelines" in caplog.text
+            with pytest.raises(CollectionError, match="Failed to fetch pipelines"):
+                await collector.collect_runs(db, pipeline)
 
 
 @pytest.mark.asyncio
-async def test_gitlab_http_exception_handled(client, caplog):
-    """httpx.HTTPError during project resolution should be caught and logged."""
+async def test_gitlab_http_exception_raises(client):
+    """httpx.HTTPError during project resolution raises CollectionError."""
     import httpx
 
     pid = await _seed_pipeline(client)
@@ -357,11 +372,8 @@ async def test_gitlab_http_exception_handled(client, caplog):
             MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
 
             collector = GitLabCollector()
-            with caplog.at_level(logging.ERROR):
-                runs = await collector.collect_runs(db, pipeline)
-
-    assert runs == []
-    assert "HTTP error resolving GitLab project ID" in caplog.text
+            with pytest.raises(CollectionError, match="HTTP error resolving GitLab project ID"):
+                await collector.collect_runs(db, pipeline)
 
 
 @pytest.mark.asyncio
@@ -548,6 +560,39 @@ async def test_gitlab_job_filter_no_match_skips(client, caplog):
 
     assert len(runs) == 0
     assert "Skipped 1 pipeline(s)" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_gitlab_job_filter_fetch_error_raises(client):
+    """A failed jobs fetch on a filtered pipeline must raise CollectionError,
+    not be mistaken for a no-match skip (silent run loss)."""
+    pid = await _seed_pipeline(client)
+    db = await get_db()
+
+    await db.execute("UPDATE pipelines SET platform_project_id = ? WHERE id = ?", ("77777", pid))
+    await db.commit()
+
+    cursor = await db.execute("SELECT * FROM pipelines WHERE id = ?", (pid,))
+    pipeline = dict(await cursor.fetchone())
+    pipeline["jobs"] = json.dumps(["autofix-rfe"])
+    pipeline["job_patterns"] = None
+
+    single_pipeline = [GITLAB_PIPELINE_RESPONSE[0]]
+    pipelines_resp = _make_mock_response(200, single_pipeline)
+    jobs_error_resp = _make_mock_response(500, None)
+    jobs_error_resp.text = "Internal Server Error"
+    mock_client = _build_mock_client([pipelines_resp, jobs_error_resp])
+
+    with patch("backend.collector.gitlab.backend.config") as mock_config:
+        mock_config.settings.gitlab_token = "fake-token"
+
+        with patch("httpx.AsyncClient") as MockClient:
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+            MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            collector = GitLabCollector()
+            with pytest.raises(CollectionError, match="Failed to fetch jobs"):
+                await collector.collect_runs(db, pipeline)
 
 
 @pytest.mark.asyncio

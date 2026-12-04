@@ -5,7 +5,7 @@ from urllib.parse import urlparse
 import httpx
 
 import backend.config
-from backend.collector.base import PlatformCollector
+from backend.collector.base import CollectionError, PlatformCollector
 from backend.collector.job_filter import has_job_filters, matches_job_filter, parse_job_filters
 
 logger = logging.getLogger(__name__)
@@ -71,6 +71,7 @@ class GitHubCollector(PlatformCollector):
         pipeline: dict,
         *,
         since: datetime | None = None,
+        full_scan: bool = False,
     ) -> list[dict]:
         # Try DB credential first, then fall back to env var
         token = None
@@ -85,24 +86,20 @@ class GitHubCollector(PlatformCollector):
             token = backend.config.settings.github_token
 
         if not token:
-            logger.warning(
-                "No GitHub token configured (OBSERVATORY_GITHUB_TOKEN). "
-                "Skipping collection for pipeline %s.",
-                pipeline.get("slug", "?"),
+            raise CollectionError(
+                "GitHub token is not configured (no DB credential, "
+                "OBSERVATORY_GITHUB_TOKEN unset)"
             )
-            return []
 
         repo_url = pipeline.get("repo_url", "")
         try:
             owner, repo = _parse_owner_repo(repo_url)
-        except ValueError:
-            logger.error("Invalid repo_url for pipeline %s: %s", pipeline.get("slug", "?"), repo_url)
-            return []
+        except ValueError as exc:
+            raise CollectionError(
+                f"Invalid repo_url for pipeline {pipeline.get('slug', '?')}: {repo_url}"
+            ) from exc
 
         url = f"{API_BASE}/repos/{owner}/{repo}/actions/runs"
-        params = {"per_page": 20}
-        if since is not None:
-            params["created"] = f">={since.date().isoformat()}"
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
@@ -110,53 +107,71 @@ class GitHubCollector(PlatformCollector):
 
         try:
             async with httpx.AsyncClient(verify=backend.config.settings.ssl_verify) as client:
-                response = await client.get(
-                    url, params=params, headers=headers, timeout=30.0,
-                )
+                workflow_runs = []
+                page = 1
+                while True:
+                    params = {"per_page": 100 if full_scan else 20}
+                    if full_scan:
+                        params["page"] = page
+                    if since is not None:
+                        params["created"] = f">={since.date().isoformat()}"
 
-                # Check rate limiting
-                remaining = response.headers.get("x-ratelimit-remaining")
-                if remaining is not None:
+                    response = await client.get(
+                        url, params=params, headers=headers, timeout=30.0,
+                    )
+
+                    remaining = response.headers.get("x-ratelimit-remaining")
+                    if remaining is not None:
+                        try:
+                            remaining_int = int(remaining)
+                            if remaining_int <= 10:
+                                logger.warning(
+                                    "GitHub API rate limit nearly exhausted: %d requests remaining.",
+                                    remaining_int,
+                                )
+                        except ValueError:
+                            pass
+
+                    if response.status_code in (401, 403):
+                        raise CollectionError(
+                            f"GitHub API returned {response.status_code} for "
+                            f"{owner}/{repo} — rate limit or credential/"
+                            f"permissions problem: {response.text[:200]}"
+                        )
+
+                    if response.status_code != 200:
+                        raise CollectionError(
+                            f"GitHub API returned status {response.status_code} "
+                            f"for {owner}/{repo}: {response.text[:500]}"
+                        )
+
                     try:
-                        remaining_int = int(remaining)
-                        if remaining_int <= 10:
-                            logger.warning(
-                                "GitHub API rate limit nearly exhausted: %d requests remaining.",
-                                remaining_int,
-                            )
-                    except ValueError:
-                        pass
-
-                if response.status_code == 403:
-                    logger.error(
-                        "GitHub API returned 403 for %s/%s. Possible rate limit or permissions issue.",
-                        owner, repo,
-                    )
-                    return []
-
-                if response.status_code != 200:
-                    logger.error(
-                        "GitHub API returned status %d for %s/%s: %s",
-                        response.status_code, owner, repo,
-                        response.text[:500],
-                    )
-                    return []
-
-                data = response.json()
+                        page_runs = response.json()["workflow_runs"]
+                    except ValueError as exc:
+                        raise CollectionError(
+                            f"Malformed JSON from GitHub API for {owner}/{repo}: {exc}"
+                        ) from exc
+                    except (KeyError, TypeError) as exc:
+                        raise CollectionError(
+                            f"Malformed response from GitHub API for "
+                            f"{owner}/{repo}: missing 'workflow_runs'"
+                        ) from exc
+                    if not isinstance(page_runs, list):
+                        raise CollectionError(
+                            f"Unexpected 'workflow_runs' format from GitHub API "
+                            f"for {owner}/{repo}: {type(page_runs).__name__}"
+                        )
+                    workflow_runs.extend(page_runs)
+                    if not full_scan or len(page_runs) < 100:
+                        break
+                    page += 1
+        except CollectionError:
+            raise
         except httpx.HTTPError as exc:
-            logger.error(
-                "HTTP error fetching workflow runs for %s/%s: %s",
-                owner, repo, exc,
-            )
-            return []
-        except Exception as exc:
-            logger.error(
-                "Unexpected error fetching workflow runs for %s/%s: %s",
-                owner, repo, exc,
-            )
-            return []
+            raise CollectionError(
+                f"HTTP error fetching workflow runs for {owner}/{repo}: {exc}"
+            ) from exc
 
-        workflow_runs = data.get("workflow_runs", [])
         results: list[dict] = []
 
         # --- Job filtering ---
