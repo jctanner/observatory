@@ -290,3 +290,21 @@ Validation:
   lingering worker running intermediate code (duplicate root-blob rows;
   deduped). System suspend/resume stepped the clock, which made log
   timestamps non-monotonic for a while. `data/observatory.db` now ~36GB.
+
+## 2026-12-04 (afternoon) — Backfill to parity
+
+- Measured parity: 18.8k of ~228k data repo files stored; epic 36%,
+  testgen 25%, rfe-assessor 3.6%, rfe-autofixer 4.7%. Data repos are
+  ~1.2-1.5 GB at full parity — the 36 GB DB is dominated by ci_job
+  artifacts (~290k rows), so parity is not a disk risk.
+- Sped up ingestion for the backfill (`c457456`): raw file fetches run
+  5-way concurrent in chunks of 50; per-cycle file cap 2,000 → 10,000.
+  ~9-15 files/sec sustained vs ~3 sequential.
+- Found and fixed a parity blocker (`9291f26`): the 10-page unit tree
+  cap truncated rfe-assess-data's ~3.5k-file units at exactly 1,000
+  files and the presence check then marked them complete. Cap raised to
+  100 pages (10k entries, warning on hit); the 7 truncated units were
+  purged for full re-ingestion.
+- One-off driver `var/backfill_driver.py` (gitignored) triggers cycles
+  until per-pipeline file-count parity or two zero-progress cycles;
+  progress in `var/backfill.log`.
