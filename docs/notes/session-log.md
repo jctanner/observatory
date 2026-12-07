@@ -308,3 +308,23 @@ Validation:
 - One-off driver `var/backfill_driver.py` (gitignored) triggers cycles
   until per-pipeline file-count parity or two zero-progress cycles;
   progress in `var/backfill.log`.
+
+## 2026-12-07 — Backfill to parity (completion)
+
+- Found that 9291f26's cap raise never landed (a failed multi-edit was
+  only half-retried; only the truncation warning shipped) — every
+  rfe-assess-data unit kept truncating at exactly 1,000 files, which
+  the presence check then treated as complete. Raised the cap for real
+  in 9470606, purged the 44 truncated units, re-ran the driver.
+- Parity reached: 228,077 data-repo rows, 1.05 GB of blobs (DB 36→37 GB,
+  as projected). rfe-assessor 111,940 files (43 full ~3.3k-file units),
+  test-plan-generator 16,127, strat-pipeline 76 run dirs / 2,746 files
+  (new dirs keep flowing in automatically).
+- Known residual (~1.7k files, 2%): epic-decomposer 230 and
+  rfe-autofixer ~1,480 short — files appended to already-present units
+  after ingestion; presence-keying never re-examines stored units.
+  Fix candidate: compare stored counts against unit trees each cycle
+  (~700 extra API calls) and re-ingest grown units. Not done.
+- Weekend ops: daily cycles + user-triggered runs kept everything
+  healthy; the Friday driver had converged early purely because of the
+  truncation bug above.
