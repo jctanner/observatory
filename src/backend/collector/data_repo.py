@@ -44,7 +44,10 @@ _ROOT_SOURCE_REF = ""
 # Bounds on API usage per cycle.
 _MAX_LIST_PAGES = 20
 _MAX_ROOT_DESCENTS = 5
-_MAX_TREE_PAGES = 10
+# Unit trees paginate up to this many pages (100 entries each); a unit
+# larger than this is stored partially and logged. Sized so the known
+# ~3.5k-file units of rfe-assess-data fit completely.
+_MAX_TREE_PAGES = 100
 _MAX_NEW_RUN_DIRS_PER_CYCLE = 25
 _MAX_FILES_PER_CYCLE = 10000
 
